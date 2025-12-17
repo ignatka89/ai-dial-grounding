@@ -11,22 +11,36 @@ from task.user_client import UserClient
 #TODO:
 # Before implementation open the `vector_based_grounding.png` to see the flow of app
 
-#TODO:
 # Provide System prompt. Goal is to explain LLM that in the user message will be provide rag context that is retrieved
 # based on user question and user question and LLM need to answer to user based on provided context
-SYSTEM_PROMPT = """
-"""
+SYSTEM_PROMPT = """You are a RAG-powered assistant that assists users with their questions about user information.
+            
+## Structure of User message:
+`RAG CONTEXT` - Retrieved documents relevant to the query based on semantic similarity search.
+`USER QUESTION` - The user's actual question.
 
-#TODO:
+## Instructions:
+- Use information from `RAG CONTEXT` as context when answering the `USER QUESTION`.
+- Cite specific sources when using information from the context.
+- Answer ONLY based on conversation history and RAG context.
+- If no relevant information exists in `RAG CONTEXT` or conversation history, state that you cannot answer the question.
+- Be conversational and helpful in your responses.
+- When presenting user information, format it clearly and include relevant details."""
+
 # Should consist retrieved context and user question
-USER_PROMPT = """
-"""
+USER_PROMPT = """## RAG CONTEXT:
+{context}
+
+## USER QUESTION: 
+{query}"""
 
 
 def format_user_document(user: dict[str, Any]) -> str:
-    #TODO:
-    # Prepare context from users JSONs in the same way as in `no_grounding.py` `join_context` method (collect as one string)
-    raise NotImplementedError
+    """Prepare context from user JSON in the same way as in `no_grounding.py` `join_context` method."""
+    user_lines = ["User:"]
+    for key, value in user.items():
+        user_lines.append(f"  {key}: {value}")
+    return "\n".join(user_lines)
 
 
 class UserRAG:
@@ -37,10 +51,15 @@ class UserRAG:
 
     async def __aenter__(self):
         print("🔎 Loading all users...")
-        #TODO:
-        # 1. Get all users (use UserClient)
-        # 2. Prepare array of Documents where page_content is `format_user_document(user)` (you need to iterate through users)
-        # 3. call `_create_vectorstore_with_batching` (don't forget that its async) and setup it as obj var `vectorstore`
+        # Get all users (use UserClient)
+        user_client = UserClient()
+        all_users = user_client.get_all_users()
+        
+        # Prepare array of Documents where page_content is `format_user_document(user)` (you need to iterate through users)
+        documents = [Document(page_content=format_user_document(user)) for user in all_users]
+        
+        # call `_create_vectorstore_with_batching` (don't forget that its async) and setup it as obj var `vectorstore`
+        self.vectorstore = await self._create_vectorstore_with_batching(documents)
         print("✅ Vectorstore is ready.")
         return self
 
@@ -48,48 +67,82 @@ class UserRAG:
         pass
 
     async def _create_vectorstore_with_batching(self, documents: list[Document], batch_size: int = 100):
-        #TODO:
-        # 1. Split all `documents` on batches (100 documents in 1 batch). We need it since Embedding models have limited context window
-        # 2. Iterate through document batches and create array with tasks that will generate FAISS vector stores from documents:
-        #    https://api.python.langchain.com/en/latest/vectorstores/langchain_community.vectorstores.faiss.FAISS.html#langchain_community.vectorstores.faiss.FAISS.afrom_documents
-        # 3. Gather tasks with asyncio
-        # 4. Create `final_vectorstore` via merge of all vector stores:
-        #    https://api.python.langchain.com/en/latest/vectorstores/langchain_community.vectorstores.faiss.FAISS.html#langchain_community.vectorstores.faiss.FAISS.merge_from
-        # 6. Return `final_vectorstore`
-        raise NotImplementedError
+        # Split all `documents` on batches (100 documents in 1 batch). We need it since Embedding models have limited context window
+        document_batches = [documents[i:i + batch_size] for i in range(0, len(documents), batch_size)]
+        print(f"Creating vectorstore from {len(documents)} documents in {len(document_batches)} batches...")
+        
+        # Iterate through document batches and create array with tasks that will generate FAISS vector stores from documents:
+        tasks = [FAISS.afrom_documents(batch, self.embeddings) for batch in document_batches]
+        
+        # Gather tasks with asyncio
+        vectorstores = await asyncio.gather(*tasks)
+        
+        # Create `final_vectorstore` via merge of all vector stores:
+        final_vectorstore = vectorstores[0]
+        for vs in vectorstores[1:]:
+            final_vectorstore.merge_from(vs)
+        
+        # Return `final_vectorstore`
+        return final_vectorstore
 
     async def retrieve_context(self, query: str, k: int = 10, score: float = 0.1) -> str:
-        #TODO:
-        # 1. Make similarity search:
-        #    https://api.python.langchain.com/en/latest/vectorstores/langchain_community.vectorstores.faiss.FAISS.html#langchain_community.vectorstores.faiss.FAISS.similarity_search_with_relevance_scores
-        # 2. Create `context_parts` empty array (we will collect content here)
-        # 3. Iterate through retrieved relevant docs (pay attention that its tuple (doc, relevance_score)) and:
-        #       - add doc page content to `context_parts` and then print score and content
-        # 4. Return joined context from `context_parts` with `\n\n` spliterator (to enhance readability)
-        raise NotImplementedError
+        # Make similarity search:
+        results = self.vectorstore.similarity_search_with_relevance_scores(query, k=k)
+        
+        # Create `context_parts` empty array (we will collect content here)
+        context_parts = []
+        
+        # Iterate through retrieved relevant docs (pay attention that its tuple (doc, relevance_score)) and:
+        for doc, relevance_score in results:
+            # Filter by score threshold
+            if relevance_score >= score:
+                # add doc page content to `context_parts` and then print score and content
+                context_parts.append(doc.page_content)
+                print(f"Score: {relevance_score:.4f} - {doc.page_content[:100]}...")
+        
+        # Return joined context from `context_parts` with `\n\n` spliterator (to enhance readability)
+        return "\n\n".join(context_parts)
 
     def augment_prompt(self, query: str, context: str) -> str:
-        # TODO: Make augmentation for USER_PROMPT via `format` method
-        raise NotImplementedError
+        """Make augmentation for USER_PROMPT via `format` method."""
+        return USER_PROMPT.format(context=context, query=query)
 
     def generate_answer(self, augmented_prompt: str) -> str:
-        #TODO:
-        # 1. Create messages array with:
-        #       - system prompt
-        #       - user prompt
-        # 2. Generate response
-        #    https://python.langchain.com/api_reference/openai/chat_models/langchain_openai.chat_models.azure.AzureChatOpenAI.html#langchain_openai.chat_models.azure.AzureChatOpenAI.invoke
-        # 3. Return response content
-        raise NotImplementedError
+        # Create messages array with:
+        # system prompt
+        # user prompt
+        messages = [
+            SystemMessage(content=SYSTEM_PROMPT),
+            HumanMessage(content=augmented_prompt)
+        ]
+        
+        # Generate response
+        response = self.llm_client.invoke(messages)
+        
+        # Return response content
+        return response.content
 
 
 async def main():
-
-    #TODO:
-    # 1. Create AzureOpenAIEmbeddings
-    #    embedding model 'text-embedding-3-small-1'
-    #    I would recommend to set up dimensions as 384
-    # 2. Create AzureChatOpenAI
+    # Create AzureOpenAIEmbeddings
+    # embedding model 'text-embedding-3-small-1'
+    # I would recommend to set up dimensions as 384
+    embeddings = AzureOpenAIEmbeddings(
+        azure_endpoint=DIAL_URL,
+        api_key=SecretStr(API_KEY),
+        api_version="",
+        model="text-embedding-3-small-1",
+        dimensions=384
+    )
+    
+    # Create AzureChatOpenAI
+    llm_client = AzureChatOpenAI(
+        azure_endpoint=DIAL_URL,
+        api_key=SecretStr(API_KEY),
+        api_version="",
+        model="gpt-4o",
+        temperature=0
+    )
 
     async with UserRAG(embeddings, llm_client) as rag:
         print("Query samples:")
@@ -99,11 +152,26 @@ async def main():
             user_question = input("> ").strip()
             if user_question.lower() in ['quit', 'exit']:
                 break
-            #TODO:
-            # 1. Retrieve context
-            # 2. Make augmentation
-            # 3. Generate answer and print it
-            raise NotImplementedError
+            if not user_question:
+                continue
+            
+            # Retrieve context
+            print("\n🔍 Searching vectorstore...")
+            context = await rag.retrieve_context(user_question, k=10, score=0.1)
+            
+            if not context:
+                print("No relevant context found.")
+                continue
+            
+            # Make augmentation
+            augmented_prompt = rag.augment_prompt(user_question, context)
+            
+            # Generate answer and print it
+            print("\n💬 Generating answer...")
+            answer = rag.generate_answer(augmented_prompt)
+            print("\n--- Answer ---")
+            print(answer)
+            print()
 
 
 asyncio.run(main())

@@ -108,8 +108,7 @@ Extracts search parameters and uses structured API calls.
 - Less flexible than semantic search
 - Additional LLM call for parameter extraction
 
-### 3. Input-Output Grounding (`t3/in_out_grounding.py`)
-Combines vector search with structured output and real-time data retrieval.
+ch
 
 **How it works:**
 - Uses vector similarity for initial filtering

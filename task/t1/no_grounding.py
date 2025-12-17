@@ -54,33 +54,53 @@ class TokenTracker:
             'batch_tokens': self.batch_tokens
         }
 
-#TODO:
-# 1. Create AzureChatOpenAI client
-#    hint: api_version set as empty string if you gen an error that indicated that api_version cannot be None
-# 2. Create TokenTracker
+# Create AzureChatOpenAI client
+llm_client = AzureChatOpenAI(
+    azure_endpoint=DIAL_URL,
+    api_key=SecretStr(API_KEY),
+    api_version="",
+    model="gpt-4o",
+    temperature=0
+)
+
+# Create TokenTracker
+token_tracker = TokenTracker()
 
 def join_context(context: list[dict[str, Any]]) -> str:
-    #TODO:
-    # You cannot pass raw JSON with user data to LLM (" sign), collect it in just simple string or markdown.
-    # You need to collect it in such way:
-    # User:
-    #   name: John
-    #   surname: Doe
-    #   ...
-    raise NotImplementedError
+    """Format user data as a readable string for LLM context."""
+    formatted_users = []
+    for user in context:
+        user_lines = ["User:"]
+        for key, value in user.items():
+            user_lines.append(f"  {key}: {value}")
+        formatted_users.append("\n".join(user_lines))
+    return "\n\n".join(formatted_users)
 
 
 async def generate_response(system_prompt: str, user_message: str) -> str:
     print("Processing...")
-    #TODO:
-    # 1. Create messages array with system prompt and user message
-    # 2. Generate response (use `ainvoke`, don't forget to `await` the response)
-    # 3. Get usage (hint, usage can be found in response metadata (its dict) and has name 'token_usage', that is also
-    #    dict and there you need to get 'total_tokens')
-    # 4. Add tokens to `token_tracker`
-    # 5. Print response content and `total_tokens`
-    # 5. return response content
-    raise NotImplementedError
+    # Create messages array with system prompt and user message
+    messages = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_message)
+    ]
+    
+    # Generate response (use `ainvoke`, don't forget to `await` the response)
+    response = await llm_client.ainvoke(messages)
+    
+    # Get usage (hint, usage can be found in response metadata (its dict) and has name 'token_usage', that is also
+    # dict and there you need to get 'total_tokens')
+    token_usage = response.response_metadata.get('token_usage', {})
+    total_tokens = token_usage.get('total_tokens', 0)
+    
+    # Add tokens to `token_tracker`
+    token_tracker.add_tokens(total_tokens)
+    
+    # Print response content and `total_tokens`
+    print(f"Response tokens: {total_tokens}")
+    
+    # Return response content
+    return response.content
 
 
 async def main():
@@ -91,24 +111,59 @@ async def main():
     if user_question:
         print("\n--- Searching user database ---")
 
-        #TODO:
-        # 1. Get all users (use UserClient)
-        # 2. Split all users on batches (100 users in 1 batch). We need it since LLMs have its limited context window
-        # 3. Prepare tasks for async run of response generation for users batches:
-        #       - create array tasks
-        #       - iterate through `user_batches` and call `generate_response` with these params:
-        #           - BATCH_SYSTEM_PROMPT (system prompt)
-        #           - User prompt, you need to format USER_PROMPT with context from user batch and user question
-        # 4. Run task asynchronously, use method `gather` form `asyncio`
-        # 5. Filter results on 'NO_MATCHES_FOUND' (see instructions for BATCH_SYSTEM_PROMPT)
-        # 5. If results after filtration are present:
-        #       - combine filtered results with "\n\n" spliterator
-        #       - generate response with such params:
-        #           - FINAL_SYSTEM_PROMPT (system prompt)
-        #           - User prompt: you need to make augmentation of retrieved result and user question
-        # 6. Otherwise prin the info that `No users found matching`
-        # 7. In the end print info about usage, you will be impressed of how many tokens you have used. (imagine if we have 10k or 100k users 😅)
-    raise NotImplementedError
+        # Get all users (use UserClient)
+        user_client = UserClient()
+        all_users = user_client.get_all_users()
+        
+        # Split all users on batches (100 users in 1 batch). We need it since LLMs have its limited context window
+        batch_size = 100
+        user_batches = [all_users[i:i + batch_size] for i in range(0, len(all_users), batch_size)]
+        print(f"Split {len(all_users)} users into {len(user_batches)} batches")
+        
+        # Prepare tasks for async run of response generation for users batches:
+        # create array tasks
+        tasks = []
+        # iterate through `user_batches` and call `generate_response` with these params:
+        for batch in user_batches:
+            # BATCH_SYSTEM_PROMPT (system prompt)
+            # User prompt, you need to format USER_PROMPT with context from user batch and user question
+            batch_context = join_context(batch)
+            user_prompt = USER_PROMPT.format(context=batch_context, query=user_question)
+            tasks.append(generate_response(BATCH_SYSTEM_PROMPT, user_prompt))
+        
+        # Run task asynchronously, use method `gather` form `asyncio`
+        batch_results = await asyncio.gather(*tasks)
+        
+        # Filter results on 'NO_MATCHES_FOUND' (see instructions for BATCH_SYSTEM_PROMPT)
+        filtered_results = [result for result in batch_results if result.strip() != "NO_MATCHES_FOUND"]
+        
+        # If results after filtration are present:
+        if filtered_results:
+            # combine filtered results with "\n\n" spliterator
+            combined_results = "\n\n".join(filtered_results)
+            
+            # generate response with such params:
+            # FINAL_SYSTEM_PROMPT (system prompt)
+            # User prompt: you need to make augmentation of retrieved result and user question
+            final_prompt = f"""## SEARCH RESULTS FROM BATCHES:
+{combined_results}
+
+## ORIGINAL USER QUESTION:
+{user_question}"""
+            
+            final_answer = await generate_response(FINAL_SYSTEM_PROMPT, final_prompt)
+            print("\n--- Final Answer ---")
+            print(final_answer)
+        else:
+            # Otherwise print the info that `No users found matching`
+            print("\nNo users found matching the search criteria.")
+        
+        # In the end print info about usage, you will be impressed of how many tokens you have used. (imagine if we have 10k or 100k users 😅)
+        usage_summary = token_tracker.get_summary()
+        print("\n--- Token Usage Summary ---")
+        print(f"Total tokens used: {usage_summary['total_tokens']}")
+        print(f"Number of batches: {usage_summary['batch_count']}")
+        print(f"Tokens per batch: {usage_summary['batch_tokens']}")
 
 
 if __name__ == "__main__":
